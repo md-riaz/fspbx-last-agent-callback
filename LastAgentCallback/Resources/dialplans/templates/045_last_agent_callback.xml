@@ -1,0 +1,9 @@
+﻿<extension name="last-agent-callback" number="" context="${domain_name}" continue="true" app_uuid="c1e8a2d9-6b3f-4a71-9d24-5f8c0b7e2a11" enabled="false" order="45">
+    <condition field="${call_direction}" expression="^(inbound|outbound)$" break="on-true">
+        <action application="lua" data="app.lua last_agent_callback"/>
+    </condition>
+    <condition field="${call_direction}" expression="^local$" break="on-false"/>
+    <condition field="${user_exists}" expression="^false$">
+        <action application="lua" data="app.lua last_agent_callback"/>
+    </condition>
+</extension>

@@ -1,0 +1,13 @@
+{
+    "name": "LastAgentCallback",
+    "alias": "last-agent-callback",
+    "version": "0.1.0",
+    "description": "Last-agent callback routing.",
+    "keywords": ["callback", "routing"],
+    "priority": 0,
+    "providers": ["Modules\\LastAgentCallback\\Providers\\LastAgentCallbackServiceProvider"],
+    "aliases": [],
+    "files": [],
+    "requires": [],
+    "migration": {"automatic": true, "path": "Database/Migrations", "seeds": []}
+}
