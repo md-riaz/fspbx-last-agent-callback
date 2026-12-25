@@ -16,10 +16,9 @@ Copy or extract `LastAgentCallback/` to the FS PBX application's `Modules/LastAg
 ```bash
 php artisan module:enable LastAgentCallback --no-interaction
 php artisan modules:configure LastAgentCallback --no-interaction
-php artisan module:install-LastAgentCallback
 ```
 
-The template `045_last_agent_callback.xml` is disabled by default. Installation does not activate a tenant, DID, route, or production call. Follow the module README activation procedure and obtain explicit approval before enabling production traffic.
+The module registers its disabled-by-default route through the stock FS PBX database template catalog, without patching core. The configuration command runs the install and update hooks; repeating it is safe when there are no unmanaged conflicts. The template `045_last_agent_callback.xml` is disabled by default. Installation does not activate a tenant, DID, route, or production call. Follow the module README activation procedure and obtain explicit approval before enabling production traffic.
 
 ## Runtime assets
 
@@ -36,6 +35,6 @@ It refuses to overwrite unmanaged files and removes only matching module-owned f
 
 ## Compatibility
 
-This is an FS PBX module, not a standalone PHP application. It uses the host application's Laravel container, models, database, dialplan catalog, and FreeSWITCH runtime.
+This is an FS PBX module, not a standalone PHP application. The stock compatibility target is FS PBX v2.3.8 (dcda76d229cfba01263ee019dbd2f8926d142488). See the module README for the patched-install migration order and the separate disposable PostgreSQL acceptance test. It uses the host application's Laravel container, models, database, dialplan catalog, and FreeSWITCH runtime.
 
 See `LastAgentCallback/README.md` for lifecycle, installation, activation, verification, rollback, and uninstall boundaries.

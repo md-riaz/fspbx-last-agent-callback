@@ -1,4 +1,4 @@
-﻿# Last-Agent Callback Routing
+# Last-Agent Callback Routing
 
 This module stores the last eligible external caller for an agent and routes a later inbound callback to that agent when the callback is still valid.
 
@@ -88,7 +88,17 @@ Verify the table and indexes in PostgreSQL:
 \di last_agent_callbacks*
 ```
 
-Verify that the shared template catalog discovers the callback template and that the template remains disabled. Do not enable it during the migration step.
+The configuration command runs the install and update hooks. The module registers a custom row in the stock database dialplan catalog and narrowly backfills its single disabled route for existing domains; normal stock provisioning handles new domains. It does not bootstrap unrelated routes. The catalog inclusion flag and the route XML enabled flag are different: an included template with disabled XML creates a dormant route. A disabled catalog row produces no new route. Stock v2.3.8 exposes its enabled toggle only for default catalog rows; a migrated disabled custom row intentionally stays disabled until an explicit reviewed re-inclusion procedure is chosen. Existing route fields, details and enabled state are not rewritten.
+
+### Upgrading an installation with a patched core
+
+1. Back up the database and identify the exact installed FS PBX version and local core patch. Use a maintenance window; pause tenant creation, template edits and any other cluster provisioning workers.
+2. Replace the module files **first**, eliminating the boot-time call to the nonexistent `registerDirectory()`. Do not restore the core file while the old provider is enabled.
+3. Restore only the identified patched catalog file to the matching upstream version, preserving unrelated changes. Run the configuration command again against stock core.
+4. The module migrates an exact historical default row into its reserved custom row, preserving the existing catalog disabled flag. Unowned custom rows, duplicates or modified legacy defaults cause a fail-closed conflict; review them without overwriting tenant configuration. A modified module-owned template is preserved and not used for bundled backfill.
+5. Verify the catalog, old/new domain states and Lua hashes before separately approving activation. A previous Lua revision whose bytes differ from the bundled resources is intentionally refused; resolve its ownership and upgrade procedure explicitly.
+
+The compatibility work targets single-database stock FS PBX v2.3.8; multi-node replication, concurrent external provisioning and real FreeSWITCH calls are separate acceptance items.
 
 ## Activation procedure
 
@@ -145,13 +155,24 @@ Never restore an unverified backup. Never delete unrelated files from `/usr/shar
 
 ## Uninstall requirements
 
-A future uninstall command must remove only:
+The uninstall hook is conservative and operates while the module is still enabled. Deactivate callback-referencing routes, reload the affected caches and drain any in-flight calls before uninstall. The hook refuses enabled/ambiguous referencing routes and unowned or modified same-key catalog rows. It removes only:
 
-- this module's migration objects;
+- this module's reserved, unchanged catalog row;
 - this module's managed runtime links or files;
-- this module's managed dialplan rows, if any.
+- no tenant dialplan rows or callback history automatically.
 
-It must preserve unmanaged runtime files, core dialplans, tenant configuration, and historical records unless retention removal is explicitly approved.
+It preserves unmanaged runtime files, core dialplans, dormant tenant routes and historical records. After a successful hook, disable the module; do not re-enable retained dormant routes until the module is installed again.
+
+```bash
+php artisan module:uninstall-LastAgentCallback
+php artisan module:disable LastAgentCallback --no-interaction
+```
+
+## Isolated qualification
+
+- From this module checkout: `php Tests/Smoke/runtime-files.php` verifies actual filesystem install, conflict refusal, idempotence and rollback using synthetic catalog callbacks. It is not a database test.
+- On a **disposable** exact stock FS PBX v2.3.8 checkout with PHP 8.4, Composer dependencies installed using `composer install --no-scripts`, and local PostgreSQL binaries, copy the module and feature/unit tests as directed by `Tests/run-stock-lab.sh`. The script refuses a different revision, creates a temporary socket-only cluster and never starts FreeSWITCH. No production data, credentials or calls.
+- Record separately: stock Artisan boot and command registration; old-provider reproduction; PostgreSQL catalog/tenant tests; runtime asset fixture; actual FreeSWITCH media/call and replication acceptance. An unrun database test is not evidence of successful install.
 
 ## Production change record
 
