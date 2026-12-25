@@ -5,6 +5,7 @@ namespace Modules\LastAgentCallback\Services;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Symfony\Component\Console\Output\OutputInterface;
+use Throwable;
 
 final class LastAgentCallbackRuntime
 {
@@ -15,37 +16,144 @@ final class LastAgentCallbackRuntime
         'app/last_agent_callback_consume/index.lua',
     ];
 
+    public function __construct(private readonly LastAgentCallbackDialplan $dialplan) {}
+
     public function install(OutputInterface $output): void
     {
-        $root = $this->runtimeRoot();
-        foreach (self::FILES as $relative) {
-            $source = __DIR__.'/../Resources/freeswitch_scripts/'.$relative;
-            $target = rtrim($root, '/').'/'.$relative;
-            if (!is_file($source)) throw new RuntimeException("Missing module runtime asset: {$relative}");
-            if (file_exists($target) && (!is_file($target) || hash_file('sha256', $source) !== hash_file('sha256', $target))) {
-                throw new RuntimeException("Refusing to overwrite unmanaged runtime asset: {$target}");
+        $assets = $this->assets(); // Preflight every path before any mutation.
+        $created = [];
+        try {
+            foreach ($assets as [$source, $target, $link]) {
+                if ($this->existing($source, $target)) continue;
+                if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0755, true) && !is_dir(dirname($target))) {
+                    throw new RuntimeException('Unable to create runtime directory: '.dirname($target));
+                }
+                $this->copyNew($source, $target, $created);
             }
-            if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0755, true) && !is_dir(dirname($target))) {
-                throw new RuntimeException("Unable to create runtime directory: ".dirname($target));
-            }
-            if (!is_file($target) && !copy($source, $target)) throw new RuntimeException("Unable to install runtime asset: {$target}");
+            $this->dialplan->install($output);
+        } catch (Throwable $error) {
+            $this->rollbackCreated($created, $error);
+            throw $error;
+        }
+        foreach ($assets as [, $target]) {
             $output->writeln("Verified {$target}");
         }
     }
 
     public function uninstall(OutputInterface $output): void
     {
+        $assets = $this->assets();
+        $removed = [];
+        try {
+            $this->dialplan->uninstall($output, function () use ($assets, &$removed): void {
+                foreach ($assets as [$source, $target, $link]) {
+                    if (!$this->existing($source, $target)) continue;
+                    if (!unlink($target)) {
+                        throw new RuntimeException("Unable to remove runtime asset: {$target}");
+                    }
+                    $removed[] = [$source, $target, $link];
+                }
+            });
+        } catch (Throwable $error) {
+            $failures = [];
+            foreach ($removed as [$source, $target, $link]) {
+                try {
+                    if (file_exists($target) || is_link($target)) {
+                        throw new RuntimeException("Path was replaced: {$target}");
+                    }
+                    if ($link !== null) {
+                        if (!symlink($link, $target)) throw new RuntimeException("Unable to restore link: {$target}");
+                    } else {
+                        $restored = [];
+                        $this->copyNew($source, $target, $restored);
+                    }
+                } catch (Throwable $restoreError) {
+                    $failures[] = $restoreError->getMessage();
+                }
+            }
+            if ($failures) throw new RuntimeException('Uninstall failed and runtime restoration needs review: '.implode('; ', $failures), 0, $error);
+            throw $error;
+        }
+        foreach ($removed as [, $target]) $output->writeln("Removed {$target}");
+    }
+
+    private function assets(): array
+    {
         $root = $this->runtimeRoot();
+        $assets = [];
         foreach (self::FILES as $relative) {
             $source = __DIR__.'/../Resources/freeswitch_scripts/'.$relative;
-            $target = rtrim($root, '/').'/'.$relative;
-            if (!file_exists($target)) continue;
-            if (!is_file($target) || hash_file('sha256', $source) !== hash_file('sha256', $target)) {
-                throw new RuntimeException("Refusing to remove unmanaged runtime asset: {$target}");
+            if (!is_file($source)) throw new RuntimeException("Missing module runtime asset: {$relative}");
+            $directory = $root;
+            foreach (explode('/', dirname($relative)) as $part) {
+                $directory .= '/'.$part;
+                if (is_link($directory) || (file_exists($directory) && !is_dir($directory))) {
+                    throw new RuntimeException("Unsafe runtime directory: {$directory}");
+                }
             }
-            unlink($target);
-            $output->writeln("Removed {$target}");
+            $target = $root.'/'.$relative;
+            $this->existing($source, $target);
+            $link = is_link($target) ? readlink($target) : null;
+            if ($link === false) throw new RuntimeException("Unable to inspect runtime link: {$target}");
+            $assets[] = [$source, $target, $link];
         }
+        return $assets;
+    }
+
+    private function existing(string $source, string $target): bool
+    {
+        clearstatcache(true, $target);
+        if (is_link($target)) {
+            // Accept only an existing direct module-source link, never a dangling
+            // or foreign link even when its content happens to match.
+            $resolved = realpath($source);
+            if ($resolved === false || realpath($target) !== $resolved) throw new RuntimeException("Refusing unmanaged runtime link: {$target}");
+            return true;
+        }
+        if (!file_exists($target)) return false;
+        $sourceHash = hash_file('sha256', $source);
+        $targetHash = is_file($target) ? hash_file('sha256', $target) : false;
+        if (!is_string($sourceHash) || !is_string($targetHash) || !hash_equals($sourceHash, $targetHash)) {
+            throw new RuntimeException("Refusing to overwrite or remove unmanaged runtime asset: {$target}");
+        }
+        return true;
+    }
+
+    private function copyNew(string $source, string $target, array &$created): void
+    {
+        $input = fopen($source, 'rb');
+        if ($input === false) throw new RuntimeException("Unable to read runtime asset: {$source}");
+        try {
+            // Exclusive creation prevents following a newly occupied target path.
+            $destination = fopen($target, 'xb');
+            if ($destination === false) throw new RuntimeException("Unable to create runtime asset: {$target}");
+            try {
+                $stat = fstat($destination);
+                $created[] = [$target, $stat];
+                if (stream_copy_to_stream($input, $destination) === false || !fflush($destination)) {
+                    throw new RuntimeException("Unable to copy runtime asset: {$target}");
+                }
+            } finally {
+                fclose($destination);
+            }
+            if (!$this->existing($source, $target)) throw new RuntimeException("Runtime asset vanished: {$target}");
+        } finally {
+            fclose($input);
+        }
+    }
+
+    private function rollbackCreated(array $created, Throwable $error): void
+    {
+        $failures = [];
+        foreach (array_reverse($created) as [$target, $stat]) {
+            clearstatcache(true, $target);
+            if (!file_exists($target) && !is_link($target)) continue;
+            $current = lstat($target);
+            if (is_link($target) || !$stat || !$current || $current['dev'] !== $stat['dev'] || $current['ino'] !== $stat['ino'] || !unlink($target)) {
+                $failures[] = $target;
+            }
+        }
+        if ($failures) throw new RuntimeException('Install failed and new runtime files need review: '.implode(', ', $failures), 0, $error);
     }
 
     private function runtimeRoot(): string
@@ -57,10 +165,10 @@ final class LastAgentCallbackRuntime
             'default_setting_enabled' => 'true',
         ])->value('default_setting_value');
         $path = is_string($path) ? rtrim(trim($path), '/') : '';
-        if ($path === '' && is_dir('/usr/share/freeswitch/scripts')) {
-            return '/usr/share/freeswitch/scripts';
+        if ($path === '' && is_dir('/usr/share/freeswitch/scripts')) $path = '/usr/share/freeswitch/scripts';
+        if ($path === '' || !str_starts_with($path, '/') || !is_dir($path) || !($root = realpath($path)) || $root === '/') {
+            throw new RuntimeException('FreeSWITCH script directory is not configured or does not exist.');
         }
-        if ($path === '' || !str_starts_with($path, '/')) throw new RuntimeException('FreeSWITCH script directory is not configured.');
-        return $path;
+        return $root;
     }
 }

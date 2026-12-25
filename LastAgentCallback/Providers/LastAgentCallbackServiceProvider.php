@@ -4,7 +4,6 @@ namespace Modules\LastAgentCallback\Providers;
 
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\Artisan;
-use App\Services\DialplanTemplateCatalog;
 use Modules\LastAgentCallback\Services\LastAgentCallbackRuntime;
 
 class LastAgentCallbackServiceProvider extends ServiceProvider
@@ -24,7 +23,6 @@ class LastAgentCallbackServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->loadMigrationsFrom(__DIR__.'/../Database/Migrations');
-        app(DialplanTemplateCatalog::class)->registerDirectory(__DIR__.'/../Resources/dialplans/templates');
         Artisan::command('module:install-LastAgentCallback', function (LastAgentCallbackRuntime $runtime): int {
             $runtime->install($this->output);
             return 0;
