@@ -1,6 +1,6 @@
 # Last-Agent Callback Routing
 
-This module stores the last eligible external caller for an agent and routes a later inbound callback to that agent when the callback is still valid.
+This module records an eligible answered outbound call from a Contact Center agent and routes a later inbound customer callback to that agent while the mapping is valid.
 
 The feature is module-owned. Core dialplan templates and core FreeSWITCH scripts must not be edited for this feature.
 
@@ -32,7 +32,15 @@ A row moves through:
 active -> claimed -> consumed
 ```
 
-A failed bridge releases the matching claim. Expired rows are ignored. Consumed rows remain as history.
+A failed bridge releases the matching claim and resumes the ordinary native dialplan. Expired rows are ignored. Consumed rows remain as history. A repeated answered outbound call replaces the active mapping; it does not overwrite an in-progress claim.
+
+### Native outbound-to-inbound identity
+
+The stock v2.4.0 directory provides authenticated agent/extension and account variables. At order 45 the module only registers a hangup hook if the authenticated agent owns the channel and no other hook would be displaced. The hook waits for native outbound routing to finish and then reads the dialed customer from `callee_id_number`, the PBX-presented business DID from `effective_caller_id_number`, and the answer/bridge timestamps. No mapping is written for an unanswered call.
+
+On a return call, the native Phone Number dialplan exports `original_did`. The module resolves the enabled native Phone Number route via its exact `original_did` detail in the same account on both paths. It does not trust an outbound route UUID as an inbound route identity. Missing, disabled or ambiguous DIDs and unavailable/DND agents leave ordinary routing unchanged. The extension UUID is used for database identity; the SIP bridge uses the current extension number and tenant domain.
+
+The current Lua runtime requires consistent customer digit formats between outbound and inbound legs; it removes formatting/leading 00 but does not guess a country code for a national-format number. Use a trunk/route that presents the same customer digit sequence. Gateway caller-ID rewriting, national/international differences, pre-existing hangup hooks, and actual SIP response/bridge behavior must be qualified in staging. The separate PHP event adapter is not subscribed by this module and is not proof of inbound queue-call capture. The verified scope is outbound agent call followed by a customer-initiated return call.
 
 ## Runtime layout
 
@@ -168,6 +176,9 @@ php artisan module:disable LastAgentCallback --no-interaction
 ```
 
 ## Isolated qualification
+
+- Run `bash Tests/run-runtime-lab.sh /path/to/stock-fspbx-v2.4.0` with PostgreSQL binaries, Lua 5.4 and lua-cjson installed. The script starts a new disposable loopback PostgreSQL database; it executes the actual module Lua through the stock `app.lua` dispatcher, using simulated channel/media and database transport. See [runtime qualification](../Tests/evidence/callback-runtime-v2.4.0.md). It does not start FreeSWITCH or place calls.
+- Before activation, use two distinct test numbers: agent calls customer A presenting business DID B, then A calls B. Inspect the resulting mapping before the return call (do not seed it). Check another DID, expired mapping, DND/unavailable agent, and no answer. On a previously installed module, uninstall through the documented lifecycle before replacing changed Lua assets; the installer intentionally refuses mismatching unmanaged files.
 
 - From this module checkout: `php Tests/Smoke/runtime-files.php` verifies actual filesystem install, conflict refusal, idempotence and rollback using synthetic catalog callbacks. It is not a database test.
 - On a **disposable** exact stock FS PBX v2.4.0 checkout with PHP 8.4, Composer dependencies installed using `composer install --no-scripts`, and local PostgreSQL binaries, copy the module and feature/unit tests as directed by `Tests/run-stock-lab.sh`. The script refuses a different revision, creates a temporary loopback-only cluster and never starts FreeSWITCH. No production data, credentials or calls.

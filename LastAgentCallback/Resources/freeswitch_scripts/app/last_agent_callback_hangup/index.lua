@@ -1,25 +1,42 @@
 local Database = require 'resources.functions.database'
 local lib = require 'app.last_agent_callback.lib'
-if not session or session:getVariable('last_agent_callback_hangup_processed') == 'true' then return end
+if not session or lib.get(session, 'last_agent_callback_hangup_processed') == 'true' then return end
 session:setVariable('last_agent_callback_hangup_processed', 'true')
+local function get(name) return lib.get(session, name) end
 
-local dbh
-local ok = pcall(function() dbh = Database.new('system') end)
-if ok and dbh and dbh:connected() then
-  local uuid = lib.uuid(session:getVariable('last_agent_callback_source_call_uuid'))
-  local domain = lib.uuid(session:getVariable('last_agent_callback_domain_uuid'))
-  local customer = lib.normalize(session:getVariable('last_agent_callback_customer_number'))
-  local did = lib.normalize(session:getVariable('last_agent_callback_presented_did') or session:getVariable('destination_number'))
-  local route = lib.uuid(session:getVariable('last_agent_callback_route_uuid'))
-  local ext = lib.uuid(session:getVariable('last_agent_callback_extension_uuid'))
-  local agent = lib.uuid(session:getVariable('fspbx_cc_agent_uuid'))
-  local answered = tonumber(session:getVariable('answer_uepoch') or '0') or 0
-  if uuid ~= '' and domain ~= '' and customer ~= '' and did ~= '' and route ~= '' and ext ~= '' and agent ~= '' and answered > 0 then
-    pcall(function() dbh:query([[insert into last_agent_callbacks(uuid,domain_uuid,route_uuid,customer_number,presented_did,agent_uuid,extension_uuid,source_call_uuid,fallback_destination,status,version,expires_at,created_at,updated_at) select gen_random_uuid(),:domain,dialplan_uuid,:customer,:did,:agent,:ext,:source,:fallback,'active',1,now()+interval '24 hours',now(),now() from v_dialplans where dialplan_uuid=:route and dialplan_enabled='true' limit 1]], {domain=domain,customer=customer,did=did,agent=agent,ext=ext,source=uuid,fallback=lib.safe_fallback(session:getVariable('last_agent_callback_fallback_destination')),route=route}) end)
-  end
-  pcall(function() dbh:release() end)
-end
+local call = lib.uuid(get('last_agent_callback_source_call_uuid'))
+local domain = lib.uuid(get('last_agent_callback_domain_uuid'))
+local name = get('domain_name')
+-- Native OutboundRouteService sets callee_id_number to the captured
+-- destination expression ($1), excluding any route access prefix.
+local customer = lib.normalize(get('callee_id_number'))
+-- OutboundRouteService assigns this at the outbound route, after order 45.
+-- It is the PBX-presented business DID, NOT the outgoing customer number.
+local did = lib.normalize(get('effective_caller_id_number'))
+local extension = lib.uuid(get('last_agent_callback_extension_uuid'))
+local agent = lib.uuid(get('last_agent_callback_agent_uuid'))
+if call == '' or domain == '' or customer == '' or did == '' or extension == '' or agent == ''
+    or customer == did or get('uuid') ~= call or get('domain_uuid') ~= domain or get('call_direction') ~= 'outbound'
+    or not name:match('^[%w.%-]+$')
+    or (tonumber(get('answer_uepoch')) or 0) <= 0 or (tonumber(get('bridge_uepoch')) or 0) <= 0 then return end
 
-local previous = session:getVariable('last_agent_callback_previous_hook') or ''
-local current = 'lua app.lua last_agent_callback_hangup'
-if lib.same_hook(previous, current) then pcall(function() freeswitch.API():executeString(previous) end) end
+lib.with_db(Database, function(dbh)
+    local route = lib.inbound_route(dbh, domain, did)
+    if route == '' or lib.agent_extension(dbh, domain, name, agent, extension, false) == '' then return end
+    -- The existing partial unique index serializes repeated outbound calls.
+    -- Do not overwrite a claim while another callback is being bridged.
+    assert(dbh:query([[
+        INSERT INTO last_agent_callbacks
+            (uuid, domain_uuid, route_uuid, customer_number, presented_did, agent_uuid,
+             extension_uuid, source_call_uuid, status, version, expires_at, created_at, updated_at)
+        VALUES (gen_random_uuid(), :domain, :route, :customer, :did, :agent,
+                :extension, :source, 'active', 1, now() + interval '24 hours', now(), now())
+        ON CONFLICT (domain_uuid, route_uuid, customer_number) WHERE status IN ('active', 'claimed')
+        DO UPDATE SET presented_did = EXCLUDED.presented_did, agent_uuid = EXCLUDED.agent_uuid,
+                      extension_uuid = EXCLUDED.extension_uuid, source_call_uuid = EXCLUDED.source_call_uuid,
+                      expires_at = EXCLUDED.expires_at, last_failure_reason = NULL, updated_at = now(),
+                      version = last_agent_callbacks.version + 1
+        WHERE last_agent_callbacks.status = 'active'
+    ]], {domain = domain, route = route, customer = customer, did = did,
+         agent = agent, extension = extension, source = call}))
+end)
