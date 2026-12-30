@@ -4,7 +4,7 @@ function M.normalize(raw)
     local value = tostring(raw or ''):match('^%s*(.-)%s*$')
     if not value:match('^%+?[%d%s().%-]+$') then return '' end
     local digits = value:gsub('%D+', '')
-    if value:sub(1, 2) == '00' then digits = digits:sub(3) end
+    if digits:sub(1, 2) == '00' then digits = digits:sub(3) end
     if #digits < 7 or #digits > 15 then return '' end
     return '+' .. digits
 end
@@ -62,6 +62,14 @@ function M.agent_extension(dbh, domain, name, agent, extension, available)
         return ''
     end
     return user
+end
+
+function M.consume(dbh, uuid, version, call)
+    assert(dbh:query([[
+        UPDATE last_agent_callbacks
+           SET status = 'consumed', answered_at = now(), consumed_at = now(), updated_at = now()
+         WHERE uuid = :uuid AND version = :version AND status = 'claimed' AND claimed_call_uuid = :call
+    ]], {uuid = uuid, version = string.format("%d", version), call = call}))
 end
 
 function M.with_db(Database, work)

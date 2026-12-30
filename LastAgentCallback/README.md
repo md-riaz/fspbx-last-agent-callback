@@ -32,7 +32,7 @@ A row moves through:
 active -> claimed -> consumed
 ```
 
-A failed bridge releases the matching claim and resumes the ordinary native dialplan. Expired rows are ignored. Consumed rows remain as history. A repeated answered outbound call replaces the active mapping; it does not overwrite an in-progress claim.
+An unanswered bridge releases the matching claim and resumes the ordinary native dialplan. The agent answer is recorded independently of database access; after the bridge, the same claim is consumed if the answer hook could not write it. If the database remains unavailable, the claim stays unavailable rather than being reused. Expired rows are ignored. Consumed rows remain as history. A repeated answered outbound call replaces the active mapping (or an expired claim), never an unexpired claim.
 
 ### Native outbound-to-inbound identity
 

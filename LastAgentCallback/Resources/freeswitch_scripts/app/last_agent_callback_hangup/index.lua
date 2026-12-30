@@ -24,7 +24,7 @@ lib.with_db(Database, function(dbh)
     local route = lib.inbound_route(dbh, domain, did)
     if route == '' or lib.agent_extension(dbh, domain, name, agent, extension, false) == '' then return end
     -- The existing partial unique index serializes repeated outbound calls.
-    -- Do not overwrite a claim while another callback is being bridged.
+    -- Do not overwrite an unexpired claim while another callback is being bridged.
     assert(dbh:query([[
         INSERT INTO last_agent_callbacks
             (uuid, domain_uuid, route_uuid, customer_number, presented_did, agent_uuid,
@@ -35,8 +35,9 @@ lib.with_db(Database, function(dbh)
         DO UPDATE SET presented_did = EXCLUDED.presented_did, agent_uuid = EXCLUDED.agent_uuid,
                       extension_uuid = EXCLUDED.extension_uuid, source_call_uuid = EXCLUDED.source_call_uuid,
                       expires_at = EXCLUDED.expires_at, last_failure_reason = NULL, updated_at = now(),
+                      status = 'active', claimed_at = NULL, claimed_call_uuid = NULL,
                       version = last_agent_callbacks.version + 1
-        WHERE last_agent_callbacks.status = 'active'
+        WHERE last_agent_callbacks.status = 'active' OR last_agent_callbacks.expires_at <= now()
     ]], {domain = domain, route = route, customer = customer, did = did,
          agent = agent, extension = extension, source = call}))
 end)

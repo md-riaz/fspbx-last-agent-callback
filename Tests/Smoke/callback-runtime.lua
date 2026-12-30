@@ -24,12 +24,15 @@ local function rows(sql, params)
     return {}
 end
 local DB = {}
+local fail_open, fail_consume, fail_marker, expected_warning
 function DB.new()
+    if fail_open then return nil end
     return setmetatable({}, {__index = DB})
 end
 function DB:connected() return true end
 function DB:release() end
 function DB:query(sql, params, callback)
+    if fail_consume and sql:find("SET status = 'consumed'", 1, true) then return false end
     local result = rows(sql, params)
     if callback then for _, row in ipairs(result) do callback(row) end end
     return true
@@ -37,7 +40,21 @@ end
 function DB:first_row(sql, params) return rows(sql, params)[1] end
 package.preload['resources.functions.database'] = function() return DB end
 package.preload['resources.functions.config'] = function() scripts_dir = scripts:gsub('/$', ''); return true end
-freeswitch = {consoleLog = function(_, message) error('Unexpected runtime warning: ' .. message) end}
+freeswitch = {
+    consoleLog = function(_, message)
+        if expected_warning then expected_warning = false; return end
+        error('Unexpected runtime warning: ' .. message)
+    end,
+    API = function()
+        return {executeString = function(_, command)
+            local call, uuid = command:match('^uuid_setvar ([%x%-]+) last_agent_callback_answered ([%x%-]+)$')
+            assert(call == session.vars.uuid and uuid)
+            if fail_marker then return '-ERR' end
+            session.vars.last_agent_callback_answered = uuid
+            return '+OK'
+        end}
+    end,
+}
 
 local domain = '11111111-1111-4111-8111-111111111111'
 local other = '22222222-2222-4222-8222-222222222222'
@@ -105,9 +122,18 @@ local function new_session(vars, answer)
             if answer then
                 local id, ver, source = data:match('last_agent_callback_consume ([%x%-]+) (%d+) ([%x%-]+)')
                 assert(id and ver and source)
+                assert(data:find('ignore_early_media=true', 1, true))
+                assert(data:find('return_ring_ready=false', 1, true))
                 -- Mirror the STOCK app.lua argv layout, not global arg.
+                fail_open = answer ~= true
+                fail_marker = answer == 'native_only'
                 entry('last_agent_callback_consume', {[0]='app.lua', [1]='last_agent_callback_consume', [2]=id, [3]=ver, [4]=source})
+                fail_open, fail_marker = false, false
+                self.vars.originate_disposition = answer == 'caller_cancelled' and 'ORIGINATOR_CANCEL' or 'call accepted'
+                if answer == 'db_outage' then fail_consume, expected_warning = true, true end
                 self.live = false
+            else
+                self.vars.originate_disposition = 'NO_ANSWER'
             end
         end,
     }
@@ -140,9 +166,14 @@ local function inbound(tenant, number, answer)
         destination_number='800', -- internal queue transfer; deliberately not the DID
     }, answer)
     entry('last_agent_callback')
+    fail_consume = false
     return session
 end
 
+local normalize = require('app.last_agent_callback.lib').normalize
+ck(normalize('(0044) 20 7946 0958') == '+442079460958'
+    and normalize('0044 20 7946 0958') == '+442079460958'
+    and normalize('+44 20 7946 0958') == '+442079460958', 'international prefix normalized after removing formatting')
 ck(outbound(call, false) and mappings() == 0, 'unanswered source call not recorded')
 ck(not outbound(call, true, {sip_authorized='false'}) and mappings() == 0, 'unauthenticated source ignored')
 ck(not outbound(call, true, {api_hangup_hook='other_hook'}) and mappings() == 0, 'existing hangup hook preserved')
@@ -165,6 +196,21 @@ local success = inbound(domain, did, true)
 ck(#success.bridges == 1 and value('SELECT status FROM last_agent_callbacks') == 'consumed', 'native app argv layout consumes exact claim on answer')
 ck(#inbound(domain, did, true).bridges == 0, 'consumed mapping not reused')
 ck(outbound(call, true) and mappings() == 2, 'new call after consumption preserves history')
+ck(#inbound(domain, did, 'caller_cancelled').bridges == 1
+    and value("SELECT count(*) FROM last_agent_callbacks WHERE status='consumed'") == '2',
+    'answer marker recovers hook DB failure even if caller cancels')
+ck(outbound(call, true) and #inbound(domain, did, 'native_only').bridges == 1
+    and value("SELECT count(*) FROM last_agent_callbacks WHERE status='consumed'") == '3',
+    'native answer-only originate result recovers when marker is unavailable')
+ck(outbound(call, true) and #inbound(domain, did, 'db_outage').bridges == 1
+    and not expected_warning and value("SELECT count(*) FROM last_agent_callbacks WHERE status='claimed'") == '1',
+    'complete DB write outage leaves claim unavailable, never reactivated')
+ck(#inbound(domain, did, true).bridges == 0 and outbound(call, true)
+    and value("SELECT count(*) FROM last_agent_callbacks WHERE status='claimed'") == '1',
+    'unexpired ambiguous claim cannot be reused or overwritten')
+run("UPDATE last_agent_callbacks SET expires_at=now()-interval '1 second' WHERE status='claimed'")
+ck(outbound(call, true) and value("SELECT count(*) FROM last_agent_callbacks WHERE status='active' AND claimed_at IS NULL AND claimed_call_uuid IS NULL") == '1',
+    'new eligible outbound call can replace expired claim without a cleanup job')
 run("UPDATE v_destinations SET destination_enabled='false' WHERE dialplan_uuid=" .. sql_quote(route))
 ck(#inbound(domain, did, true).bridges == 0, 'disabled DID uses ordinary routing')
 run("UPDATE v_destinations SET destination_enabled='true' WHERE dialplan_uuid=" .. sql_quote(route))

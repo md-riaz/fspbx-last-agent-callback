@@ -73,21 +73,30 @@ lib.with_db(Database, function(dbh)
     local previous_hangup, previous_continue = get('hangup_after_bridge'), get('continue_on_fail')
     -- The B-leg consumes exactly this claim on answer. If it cannot answer,
     -- release only our still-claimed row and let the native route continue.
+    session:setVariable('last_agent_callback_answered', '')
+    session:setVariable('originate_disposition', '')
     local ok = pcall(function()
         session:setVariable('hangup_after_bridge', 'true')
         session:setVariable('continue_on_fail', 'true')
-        local dial = "{execute_on_answer='lua app.lua last_agent_callback_consume " .. uuid .. " " .. string.format('%d', version) .. " " .. call .. "'}user/" .. user .. '@' .. name
+        local dial = "{ignore_early_media=true,return_ring_ready=false,execute_on_answer='lua app.lua last_agent_callback_consume " .. uuid .. " " .. string.format('%d', version) .. " " .. call .. "'}user/" .. user .. '@' .. name
         session:execute('bridge', dial)
     end)
     if session:ready() then
         session:setVariable('hangup_after_bridge', previous_hangup)
         session:setVariable('continue_on_fail', previous_continue)
     end
-    assert(dbh:query([[
-        UPDATE last_agent_callbacks
-           SET status = 'active', claimed_at = NULL, claimed_call_uuid = NULL,
-               last_failure_reason = 'bridge_failed', version = version + 1, updated_at = now()
-         WHERE uuid = :uuid AND version = :version AND status = 'claimed' AND claimed_call_uuid = :call
-    ]], {uuid = uuid, version = string.format("%d", version), call = call}))
+    -- With early-media and ring-ready success disabled, native "call accepted"
+    -- means the dialed agent answered. The B-leg hook also records an answer
+    -- before DB access, including if the caller hangs up during establishment.
+    if get('last_agent_callback_answered') == uuid or get('originate_disposition') == 'call accepted' then
+        lib.consume(dbh, uuid, version, call)
+    else
+        assert(dbh:query([[
+            UPDATE last_agent_callbacks
+               SET status = 'active', claimed_at = NULL, claimed_call_uuid = NULL,
+                   last_failure_reason = 'bridge_failed', version = version + 1, updated_at = now()
+             WHERE uuid = :uuid AND version = :version AND status = 'claimed' AND claimed_call_uuid = :call
+        ]], {uuid = uuid, version = string.format("%d", version), call = call}))
+    end
     if not ok then freeswitch.consoleLog('WARNING', '[last_agent_callback] bridge failed; ordinary routing retained\n') end
 end)
