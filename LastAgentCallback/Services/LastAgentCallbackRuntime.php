@@ -9,6 +9,8 @@ use Throwable;
 
 final class LastAgentCallbackRuntime
 {
+    private const LIFECYCLE_LOCK = [1279345475, 1]; // LACC namespace, lifecycle operation
+
     private const FILES = [
         'app/last_agent_callback/index.lua',
         'app/last_agent_callback/lib.lua',
@@ -20,19 +22,45 @@ final class LastAgentCallbackRuntime
 
     public function install(OutputInterface $output): void
     {
+        $this->withLifecycleLock(fn () => $this->installRuntime($output));
+    }
+
+    public function uninstall(OutputInterface $output): void
+    {
+        $this->withLifecycleLock(fn () => $this->uninstallRuntime($output));
+    }
+
+    private function withLifecycleLock(callable $operation): void
+    {
+        // Keep the lock across database commit/rollback AND file compensation.
+        // Use the write connection; this is a session lock, not a transaction lock.
+        $connection = DB::connection();
+        $lock = $connection->selectOne('SELECT pg_try_advisory_lock(?, ?) AS acquired', self::LIFECYCLE_LOCK, false);
+        if (! $lock->acquired) {
+            throw new RuntimeException('Another Last Agent Callback lifecycle command is running. Retry when it finishes.');
+        }
+
+        try {
+            $operation();
+        } finally {
+            $connection->selectOne('SELECT pg_advisory_unlock(?, ?)', self::LIFECYCLE_LOCK, false);
+        }
+    }
+
+    private function installRuntime(OutputInterface $output): void
+    {
         $assets = $this->assets(); // Preflight every path before any mutation.
         $created = [];
+        $directories = [];
         try {
             foreach ($assets as [$source, $target, $link]) {
                 if ($this->existing($source, $target)) continue;
-                if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0755, true) && !is_dir(dirname($target))) {
-                    throw new RuntimeException('Unable to create runtime directory: '.dirname($target));
-                }
+                $this->createDirectory(dirname($target), $directories);
                 $this->copyNew($source, $target, $created);
             }
             $this->dialplan->install($output);
         } catch (Throwable $error) {
-            $this->rollbackCreated($created, $error);
+            $this->rollbackCreated($created, $error, $directories);
             throw $error;
         }
         foreach ($assets as [, $target]) {
@@ -40,7 +68,7 @@ final class LastAgentCallbackRuntime
         }
     }
 
-    public function uninstall(OutputInterface $output): void
+    private function uninstallRuntime(OutputInterface $output): void
     {
         $assets = $this->assets();
         $removed = [];
@@ -65,7 +93,12 @@ final class LastAgentCallbackRuntime
                         if (!symlink($link, $target)) throw new RuntimeException("Unable to restore link: {$target}");
                     } else {
                         $restored = [];
-                        $this->copyNew($source, $target, $restored);
+                        try {
+                            $this->copyNew($source, $target, $restored);
+                        } catch (Throwable $restoreError) {
+                            $this->rollbackCreated($restored, $restoreError);
+                            throw $restoreError;
+                        }
                     }
                 } catch (Throwable $restoreError) {
                     $failures[] = $restoreError->getMessage();
@@ -142,7 +175,22 @@ final class LastAgentCallbackRuntime
         }
     }
 
-    private function rollbackCreated(array $created, Throwable $error): void
+    private function createDirectory(string $directory, array &$created): void
+    {
+        if (is_dir($directory) && ! is_link($directory)) {
+            return;
+        }
+        if (is_link($directory) || file_exists($directory)) {
+            throw new RuntimeException("Unsafe runtime directory: {$directory}");
+        }
+        $this->createDirectory(dirname($directory), $created);
+        if (! mkdir($directory, 0755)) {
+            throw new RuntimeException("Unable to create runtime directory: {$directory}");
+        }
+        $created[] = [$directory, lstat($directory)];
+    }
+
+    private function rollbackCreated(array $created, Throwable $error, array $directories = []): void
     {
         $failures = [];
         foreach (array_reverse($created) as [$target, $stat]) {
@@ -153,7 +201,22 @@ final class LastAgentCallbackRuntime
                 $failures[] = $target;
             }
         }
-        if ($failures) throw new RuntimeException('Install failed and new runtime files need review: '.implode(', ', $failures), 0, $error);
+        foreach (array_reverse($directories) as [$directory, $stat]) {
+            clearstatcache(true, $directory);
+            $current = file_exists($directory) || is_link($directory) ? lstat($directory) : false;
+            if (! $current) {
+                continue;
+            }
+            if (is_link($directory) || ! $stat || $current['dev'] !== $stat['dev'] || $current['ino'] !== $stat['ino']) {
+                $failures[] = $directory;
+            } else {
+                $entries = scandir($directory);
+                if ($entries === false || ($entries === ['.', '..'] && ! rmdir($directory))) {
+                    $failures[] = $directory;
+                }
+            }
+        }
+        if ($failures) throw new RuntimeException('Runtime rollback needs review: '.implode(', ', $failures), 0, $error);
     }
 
     private function runtimeRoot(): string

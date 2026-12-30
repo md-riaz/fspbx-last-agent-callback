@@ -24,11 +24,12 @@ class LastAgentCallbackDialplanTest extends TestCase
         parent::setUp();
         $lab = getenv('FSPBX_INSTALL_LAB');
         if (!$lab) $this->markTestSkipped('Requires disposable stock FS PBX PostgreSQL lab');
-        $this->assertSame($lab, config('database.connections.pgsql.host'));
+        $this->assertSame('dialplan_test', config('database.connections.pgsql.database'));
         $schema = 'callback_test_'.bin2hex(random_bytes(8));
         config(['database.default'=>'pgsql','database.connections.pgsql.database'=>'dialplan_test','database.connections.pgsql.search_path'=>[$schema,'public']]);
         DB::purge('pgsql');
         $this->assertSame($lab.'/data', DB::scalar('SHOW data_directory'));
+        $this->assertSame('dialplan_test', DB::scalar('SELECT current_database()'));
         DB::statement("CREATE SCHEMA $schema");
         $this->beforeApplicationDestroyed(fn()=>DB::statement("DROP SCHEMA $schema CASCADE"));
         $this->temp = sys_get_temp_dir().'/callback-test-'.Str::uuid();
@@ -92,6 +93,68 @@ class LastAgentCallbackDialplanTest extends TestCase
         $this->assertSame('new.example',$this->routes($new)->sole()->dialplan_context);
     }
 
+    public function test_native_configure_lifecycle_installs_and_removes_only_owned_runtime_assets(): void
+    {
+        $root = $this->temp.'/scripts';
+        File::makeDirectory($root, 0755, true);
+        File::put($root.'/unrelated.lua', 'unrelated');
+        DB::table('v_default_settings')->insert([
+            'default_setting_uuid' => (string) Str::uuid(),
+            'default_setting_category' => 'switch',
+            'default_setting_subcategory' => 'dir',
+            'default_setting_name' => 'scripts',
+            'default_setting_enabled' => true,
+            'default_setting_value' => $root,
+        ]);
+        $d = $this->domain('native.example');
+        $this->artisan('modules:configure', ['module' => 'LastAgentCallback'])->assertSuccessful();
+        $this->assertDatabaseCount('last_agent_callbacks', 0);
+        $route = $this->routes($d)->sole();
+        $this->assertSame('false', $route->dialplan_enabled);
+        $this->assertFileExists($root.'/app/last_agent_callback/index.lua');
+        $this->artisan('modules:configure', ['module' => 'LastAgentCallback'])->assertSuccessful();
+        $this->assertEquals($route, $this->routes($d)->sole());
+
+        $this->artisan('modules:configure', ['module' => 'LastAgentCallback', '--uninstall' => true])->assertSuccessful();
+        $this->assertSame(0, $this->templates()->count());
+        $this->assertFileDoesNotExist($root.'/app/last_agent_callback/index.lua');
+        $this->assertSame('unrelated', File::get($root.'/unrelated.lua'));
+        $this->assertEquals($route, $this->routes($d)->sole());
+        $this->assertDatabaseCount('last_agent_callbacks', 0);
+    }
+
+    public function test_other_postgres_session_blocks_lifecycle_before_mutation(): void
+    {
+        $root = $this->temp.'/scripts';
+        File::makeDirectory($root, 0755, true);
+        DB::table('v_default_settings')->insert([
+            'default_setting_uuid' => (string) Str::uuid(),
+            'default_setting_category' => 'switch',
+            'default_setting_subcategory' => 'dir',
+            'default_setting_name' => 'scripts',
+            'default_setting_enabled' => true,
+            'default_setting_value' => $root,
+        ]);
+        $domain = $this->domain('locked.example');
+        config(['database.connections.callback_lock_test' => config('database.connections.pgsql')]);
+        $other = DB::connection('callback_lock_test');
+        $other->selectOne('SELECT pg_advisory_lock(?, ?)', [1279345475, 1], false);
+        try {
+            $this->artisan('modules:configure', ['module' => 'LastAgentCallback', '--update-only' => true])
+                ->expectsOutputToContain('Another Last Agent Callback lifecycle command is running')
+                ->assertFailed();
+            $this->assertSame(0, $this->templates()->count());
+            $this->assertSame(0, $this->routes($domain)->count());
+            $this->assertDirectoryDoesNotExist($root.'/app');
+        } finally {
+            $other->selectOne('SELECT pg_advisory_unlock(?, ?)', [1279345475, 1], false);
+            DB::purge('callback_lock_test');
+        }
+        $this->artisan('modules:configure', ['module' => 'LastAgentCallback', '--update-only' => true])->assertSuccessful();
+        $this->assertSame('false', $this->routes($domain)->sole()->dialplan_enabled);
+        $this->assertFileExists($root.'/app/last_agent_callback/index.lua');
+    }
+
     public function test_existing_routes_and_admin_catalog_disable_survive_update(): void
     {
         $a = $this->domain('enabled.example');
@@ -127,6 +190,23 @@ class LastAgentCallbackDialplanTest extends TestCase
         $this->assertDatabaseMissing('dialplan_templates',['template_key'=>Callback::TEMPLATE_KEY,'type'=>'default']);
     }
 
+    public function test_full_uninstall_resets_catalog_inclusion_but_reinstall_creates_only_dormant_routes(): void
+    {
+        $old = $this->domain('old.example');
+        $this->install();
+        $row = $this->templates()->sole();
+        $row->enabled = false;
+        $row->save();
+        $route = $this->routes($old)->sole();
+        app(Callback::class)->uninstall(new BufferedOutput());
+        $this->assertSame(0, $this->templates()->count());
+        $new = $this->domain('new.example');
+        $this->install();
+        $this->assertTrue($this->templates()->sole()->enabled);
+        $this->assertEquals($route, $this->routes($old)->sole());
+        $this->assertSame('false', $this->routes($new)->sole()->dialplan_enabled);
+    }
+
     public function test_unknown_same_key_custom_refuses_without_mutating_or_backfilling(): void
     {
         app(DialplanTemplateCatalog::class)->ensureSeeded();
@@ -134,10 +214,14 @@ class LastAgentCallbackDialplanTest extends TestCase
         $this->legacy(type:'custom',enabled:false);
         $before = $this->templates()->orderBy('template_uuid')->get()->toArray();
         $domain = $this->domain('conflict.example');
+        $refused = false;
         try {
             $this->install();
-            $this->fail('Expected fail-closed conflict');
-        } catch (\RuntimeException) {}
+        } catch (\RuntimeException $error) {
+            $refused = true;
+            $this->assertStringContainsString('will not take ownership', $error->getMessage());
+        }
+        $this->assertTrue($refused, 'Expected fail-closed conflict');
         $this->assertSame($before,$this->templates()->orderBy('template_uuid')->get()->toArray());
         $this->assertSame(0,$this->routes($domain)->count());
         $this->assertFalse(app(DialplanTemplateCatalog::class)->effective()->contains(fn($t)=>$t->template_key===Callback::TEMPLATE_KEY));
@@ -149,10 +233,14 @@ class LastAgentCallbackDialplanTest extends TestCase
         $this->install();
         $this->routes($d)->update(['dialplan_enabled'=>'true']);
         $before = $this->templates()->get()->toArray();
+        $refused = false;
         try {
             app(Callback::class)->uninstall(new BufferedOutput());
-            $this->fail('Expected enabled-route refusal');
-        } catch (\RuntimeException) {}
+        } catch (\RuntimeException $error) {
+            $refused = true;
+            $this->assertStringContainsString('Disable callback-referencing', $error->getMessage());
+        }
+        $this->assertTrue($refused, 'Expected enabled-route refusal');
         $this->assertSame($before,$this->templates()->get()->toArray());
         $this->routes($d)->update(['dialplan_enabled'=>'false']);
         $route = $this->routes($d)->sole();

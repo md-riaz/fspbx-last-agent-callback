@@ -2,6 +2,16 @@
 // Standalone filesystem regression using synthetic DB/catalog stubs, not a PostgreSQL acceptance test.
 namespace Illuminate\Support\Facades {
     final class DB {
+        static function connection() { return new self; }
+        function selectOne($sql, $bindings, $useReadPdo) {
+            if (str_contains($sql, 'try_advisory_lock')) {
+                if ($GLOBALS['locked'] ?? false) return (object)['acquired'=>false];
+                $GLOBALS['locked']=true;
+                return (object)['acquired'=>true];
+            }
+            $GLOBALS['locked']=false;
+            return (object)['released'=>true];
+        }
         static function table($name) { return new self; }
         function where($args) { return $this; }
         function value($key) { return $GLOBALS['root']; }
@@ -12,6 +22,15 @@ namespace Symfony\Component\Console\Output {
     final class TestOutput implements OutputInterface { function writeln(string $s): void {} }
 }
 namespace Modules\LastAgentCallback\Services {
+    // Inject a partial write only for the selected restore; normal paths use PHP.
+    function stream_copy_to_stream($input, $output) {
+        if (!empty($GLOBALS['failCopy'])) {
+            $GLOBALS['failCopy'] = false;
+            fwrite($output, 'partial');
+            return false;
+        }
+        return \stream_copy_to_stream($input, $output);
+    }
     final class LastAgentCallbackDialplan {
         public bool $rejectInstall=false;
         public bool $rejectUninstall=false;
@@ -21,7 +40,10 @@ namespace Modules\LastAgentCallback\Services {
         function uninstall($output, ?callable $remove=null):void {
             if($this->rejectUninstall) throw new \RuntimeException('synthetic active route');
             $remove?->__invoke();
-            if($this->failAfterRemoval) throw new \RuntimeException('synthetic DB commit failure');
+            if($this->failAfterRemoval) {
+                if ($GLOBALS['failRestore'] ?? false) $GLOBALS['failCopy'] = true;
+                throw new \RuntimeException('synthetic DB commit failure');
+            }
         }
     }
 }
@@ -46,7 +68,10 @@ namespace {
         file_put_contents($r.'/sentinel','keep');$rt->uninstall($out);$rt->uninstall($out);foreach($files as $f)ck(!file_exists($r.'/'.$f)&&!is_link($r.'/'.$f),'removed '.$f);ck(file_get_contents($r.'/sentinel')==='keep','unrelated file retained');
         $r=root('later-conflict');$last=$files[3];mkdir(dirname($r.'/'.$last),0755,true);file_put_contents($r.'/'.$last,'foreign');$count=$cat->installs;fails(fn()=>$rt->install($out),'later file preflight conflict');ck(!file_exists($r.'/'.$first)&&file_get_contents($r.'/'.$last)==='foreign'&&$cat->installs===$count,'no partial copy or DB mutation');
         $r=root('dangling');mkdir(dirname($r.'/'.$last),0755,true);$outside=$base.'/outside';symlink($outside,$r.'/'.$last);fails(fn()=>$rt->install($out),'dangling link refused');ck(!file_exists($outside)&&is_link($r.'/'.$last)&&!file_exists($r.'/'.$first),'foreign destination unchanged');
-        $r=root('copy-rollback');$cat->rejectInstall=true;fails(fn()=>$rt->install($out),'catalog failure');foreach($files as $f)ck(!file_exists($r.'/'.$f)&&!is_link($r.'/'.$f),'rolled back new '.$f);$cat->rejectInstall=false;
+        $r=root('copy-rollback');$cat->rejectInstall=true;fails(fn()=>$rt->install($out),'catalog failure');foreach($files as $f)ck(!file_exists($r.'/'.$f)&&!is_link($r.'/'.$f),'rolled back new '.$f);ck(!is_dir($r.'/app'),'new empty runtime directories rolled back');$cat->rejectInstall=false;
+        $r=root('preexisting-dir');mkdir($r.'/app');$cat->rejectInstall=true;fails(fn()=>$rt->install($out),'catalog failure with existing directory');ck(is_dir($r.'/app')&&count(scandir($r.'/app'))===2,'preexisting directory preserved');$cat->rejectInstall=false;
+        $r=root('lock');$GLOBALS['locked']=true;$count=$cat->installs;fails(fn()=>$rt->install($out),'concurrent lifecycle refused before mutation');ck(!is_dir($r.'/app')&&$cat->installs===$count,'lock refusal leaves files and catalog untouched');$GLOBALS['locked']=false;
+        $rt->install($out);$cat->failAfterRemoval=true;$GLOBALS['failRestore']=true;fails(fn()=>$rt->uninstall($out),'partial restoration failure reported');ck(!file_exists($r.'/'.$first),'partial restoration removed');ck(!$GLOBALS['locked'],'lock released after failure');$cat->failAfterRemoval=false;$GLOBALS['failRestore']=false;$rt->install($out);ck(hash_file('sha256',$r.'/'.$first)===hash_file('sha256',$source.$first),'install recovers missing restored asset');
         $r=root('directory-link');$outsideDir=root('outside-dir');$GLOBALS['root']=$r;symlink($outsideDir,$r.'/app');fails(fn()=>$rt->install($out),'symlink directory refused');ck(count(scandir($outsideDir))===2,'outside directory untouched');
     } finally {deleteTree($base);}
 }
