@@ -2,7 +2,7 @@
 
 Standalone FS PBX Last-Agent Callback Routing module.
 
-The module records the last eligible external caller for an agent and routes a later inbound callback to that agent while the callback is valid. It is designed to be installed under an FS PBX checkout at `Modules/LastAgentCallback`.
+The module records an eligible answered outbound call from a Contact Center agent and routes a subsequent customer callback to that agent while the mapping is valid. It is designed to be installed under an FS PBX checkout at `Modules/LastAgentCallback`.
 
 ## Contents
 
