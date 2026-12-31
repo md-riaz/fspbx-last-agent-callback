@@ -4,9 +4,9 @@ This module records an eligible answered outbound call from a Contact Center age
 
 The feature is module-owned. Core dialplan templates and core FreeSWITCH scripts must not be edited for this feature.
 
-## Current release state
+## Release and activation state
 
-The dialplan template is disabled by default:
+Version 0.1.0 is a pre-release for stock FS PBX v2.4.0. The dialplan template is disabled by default:
 
 - template: `045_last_agent_callback.xml`
 - order: `45`
@@ -14,7 +14,7 @@ The dialplan template is disabled by default:
 - `enabled="false"`
 - application UUID: `c1e8a2d9-6b3f-4a71-9d24-5f8c0b7e2a11`
 
-Do not activate a tenant, DID, or production call until the runtime installer, health checks, and full test suite are complete and a release approval is recorded.
+Install and validate in staging before enabling a tenant route. Live SIP and carrier-specific number formatting have not been qualified.
 
 ## Data and lifecycle
 
@@ -24,7 +24,7 @@ Callback identity is tenant- and route-scoped:
 (domain_uuid, route_uuid, normalized customer_number)
 ```
 
-Numbers are stored in canonical `+<digits>` form and must contain 7 to 15 digits.
+Numbers are stored as normalized `+<digits>` strings (7 to 15 digits), not necessarily E.164. Separators and leading `00` are removed; the module does not infer country codes.
 
 A row moves through:
 
@@ -80,6 +80,8 @@ Before installation:
 
 ## Staged installation
 
+Download the module ZIP from [GitHub Releases](https://github.com/md-riaz/fspbx-last-agent-callback/releases), extract the contained `LastAgentCallback/` directory into the host application's `Modules/` directory, and verify `Modules/LastAgentCallback/module.json` exists. Do not extract the ZIP directly into the application root.
+
 Run from the application root:
 
 ```bash
@@ -133,7 +135,7 @@ After installation or update, verify:
 - Callback rows are scoped by `domain_uuid`, `route_uuid`, customer number, and DID.
 - A second concurrent claimant cannot claim the same active row.
 - A claim cannot be consumed with a different UUID, version, or call UUID.
-- A failed bridge releases only its own claim.
+- An unanswered bridge releases only its own claim; an answered bridge cannot reactivate its mapping if the consume hook temporarily loses its database connection.
 - An expired row is not returned.
 - The target extension belongs to the selected agent, is enabled, and is not in DND.
 - The target route is enabled and belongs to the same domain.
@@ -178,7 +180,7 @@ php artisan module:disable LastAgentCallback --no-interaction
 ## Isolated qualification
 
 - Run `bash Tests/run-runtime-lab.sh /path/to/stock-fspbx-v2.4.0` with PostgreSQL binaries, Lua 5.4 and lua-cjson installed. The script starts a new disposable loopback PostgreSQL database; it executes the actual module Lua through the stock `app.lua` dispatcher, using simulated channel/media and database transport. See [runtime qualification](../Tests/evidence/callback-runtime-v2.4.0.md). It does not start FreeSWITCH or place calls.
-- Before activation, use two distinct test numbers: agent calls customer A presenting business DID B, then A calls B. Inspect the resulting mapping before the return call (do not seed it). Check another DID, expired mapping, DND/unavailable agent, and no answer. On a previously installed module, uninstall through the documented lifecycle before replacing changed Lua assets; the installer intentionally refuses mismatching unmanaged files.
+- Before activation, use two distinct test numbers: agent calls customer A presenting business DID B, then A calls B. Inspect the resulting mapping before the return call (do not seed it). Check another DID, expired mapping, DND/unavailable agent, and no answer. For the same spare DID, also compare international-format dialing with the usual national-format dialing. Verify redacted native `callee_id_number`, `effective_caller_id_number`, inbound caller ID, and `original_did`; inconsistent digit sequences should fall back to ordinary routing rather than match another tenant or DID. On a previously installed module, uninstall through the documented lifecycle before replacing changed Lua assets; the installer intentionally refuses mismatching unmanaged files.
 
 - From this module checkout: `php Tests/Smoke/runtime-files.php` verifies actual filesystem install, conflict refusal, idempotence and rollback using synthetic catalog callbacks. It is not a database test.
 - On a **disposable** exact stock FS PBX v2.4.0 checkout with PHP 8.4, Composer dependencies installed using `composer install --no-scripts`, and local PostgreSQL binaries, copy the module and feature/unit tests as directed by `Tests/run-stock-lab.sh`. The script refuses a different revision, creates a temporary loopback-only cluster and never starts FreeSWITCH. No production data, credentials or calls.

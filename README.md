@@ -1,40 +1,46 @@
-# Last-Agent Callback Routing
+# Last Agent Callback
 
-Standalone FS PBX Last-Agent Callback Routing module.
+A standalone FS PBX module that routes a returning customer to the Contact Center agent who last made an answered outbound call to that customer.
 
-The module records an eligible answered outbound call from a Contact Center agent and routes a subsequent customer callback to that agent while the mapping is valid. It is designed to be installed under an FS PBX checkout at `Modules/LastAgentCallback`.
+**Version:** 0.1.0 (pre-release) · **Verified core:** FS PBX v2.4.0
 
-## Contents
+## How it works
 
-- `LastAgentCallback/` module manifest, migration, provider, services, dialplan template, and FreeSWITCH Lua assets
-- `Tests/` focused feature and unit tests from the host application
+1. Agent 101 calls a customer using a configured business DID.
+2. After the answered outbound call ends, the module records the customer, business DID, tenant, inbound route and agent.
+3. If the customer calls that same DID within 24 hours, the module tries the agent's current extension.
+4. If the agent is unavailable, the mapping expired, or the bridge is unanswered, the ordinary incoming dialplan continues. Once the agent answers the callback, the mapping is consumed.
 
-## Install in FS PBX
+The callback is tenant- and DID-route-scoped. It uses the native Contact Center agent identity and FS PBX's Phone Number dialplan. It does not modify core code, add a background worker, or require a separate frontend.
 
-Copy or extract `LastAgentCallback/` to the FS PBX application's `Modules/LastAgentCallback/` directory, then run from the application root:
+## Install
+
+Download the versioned module ZIP from [GitHub Releases](https://github.com/md-riaz/fspbx-last-agent-callback/releases). Extract the `LastAgentCallback/` directory into your FS PBX application's `Modules/` directory. The resulting path must be `Modules/LastAgentCallback/module.json`.
+
+Run from the FS PBX application root:
 
 ```bash
 php artisan module:enable LastAgentCallback --no-interaction
 php artisan modules:configure LastAgentCallback --no-interaction
 ```
 
-The module registers a custom entry in **Dialplan Manager → Dialplan Templates** through the stock FS PBX database template catalog, without patching core. The stock importer creates its disabled route for existing accounts; the native account creation flow provisions it for new accounts. The configuration command runs the install and update hooks; repeating it is safe when there are no unmanaged conflicts. The template `045_last_agent_callback.xml` is disabled by default. Installation does not activate a tenant, DID, route, or production call. Follow the module README activation procedure and obtain explicit approval before enabling production traffic.
+The configure command installs the migration and managed Lua files, registers the custom **Dialplan Templates** entry and provisions the disabled route for existing accounts. Native account provisioning handles future accounts. It does not activate any tenant or DID.
 
-## Runtime assets
+For a source checkout, copy only the `LastAgentCallback/` directory; `Tests/` is for development.
 
-The installer manages only these module-owned Lua paths under `/usr/share/freeswitch/scripts`:
+## Validate before activation
 
-```text
-app/last_agent_callback/index.lua
-app/last_agent_callback/lib.lua
-app/last_agent_callback_hangup/index.lua
-app/last_agent_callback_consume/index.lua
-```
+- Use an authenticated Contact Center callback agent and enabled extension.
+- Use an enabled literal inbound Phone Number route and an outbound business caller ID matching its native `original_did`.
+- Confirm outbound and inbound customer numbers use equivalent digit formats. Formatting and leading `00` are normalized; local numbers are not converted to international format automatically.
+- In staging, test an answered outbound call followed by a customer return call, another DID, DND, expiry and no answer. Compare an internationally formatted number with the normal local dialing format.
 
-It refuses to overwrite unmanaged files and removes only matching module-owned files during uninstall.
+The template `045_last_agent_callback.xml` is disabled by default (order 45, continue=true). See the [module guide](LastAgentCallback/README.md) for configuration, activation, upgrades, and uninstall.
 
-## Compatibility
+## Verification
 
-This is an FS PBX module, not a standalone PHP application. The verified stock compatibility target is FS PBX v2.4.0 (1d2afe1759ceda4ff0426311235bc2c200bb9ed3). See the module README for the patched-install migration order and the disposable PostgreSQL acceptance test. It uses the host application's Laravel container, models, database, dialplan catalog, and FreeSWITCH runtime.
+Stock FS PBX v2.4.0: 24 actual module Lua / disposable PostgreSQL checks with simulated calls, 10 lifecycle tests (85 assertions), and 40 filesystem checks passed. Real SIP, media, carrier number formatting and multi-node operation still require staging qualification.
 
-See `LastAgentCallback/README.md` for lifecycle, installation, activation, verification, rollback, and uninstall boundaries.
+- [Runtime qualification](Tests/evidence/callback-runtime-v2.4.0.md)
+- [Native installation qualification](Tests/evidence/stock-v2.4.0.md)
+- [Changelog](CHANGELOG.md)
